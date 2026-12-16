@@ -164,14 +164,15 @@ class AsterLinkApp extends StatefulWidget {
   /// 跳过启动卡密门禁，仅供界面测试使用；正式运行必须保持 false。
   final bool skipKamiGate;
 
-  /// 定时复核卡密的间隔；正式运行每 5 分钟一次，测试可放宽以免长期占用
-  /// 测试绑定的假时钟。
-  static Duration kamiGuardInterval = const Duration(minutes: 5);
+  /// 定时复核卡密的间隔；正式运行每 30 秒一次，让后台停用尽快生效，
+  /// 测试可放宽以免长期占用测试绑定的假时钟。
+  static Duration kamiGuardInterval = const Duration(seconds: 30);
   @override
   State<AsterLinkApp> createState() => _AsterLinkAppState();
 }
 
-class _AsterLinkAppState extends State<AsterLinkApp> {
+class _AsterLinkAppState extends State<AsterLinkApp>
+    with WidgetsBindingObserver {
   /// 本地保存的卡密键名、到期时间键名与设备号键名。
   static const _kamiKey = 'kamiCode';
   static const _kamiExpireKey = 'kamiExpire';
@@ -220,35 +221,52 @@ class _AsterLinkAppState extends State<AsterLinkApp> {
     if (!_kamiDeviceReady.isCompleted) _kamiDeviceReady.complete();
   }
 
-  /// 每 5 分钟复核一次卡密；失效即清掉本地记录并锁回验证页。
+  /// 复核一次卡密：失效即清掉本地记录并锁回验证页。
+  ///
+  /// 定时器和「回到前台」共用这一处逻辑。网络异常时不锁机，等下一次复核。
+  Future<void> _recheckKami() async {
+    final current = _savedKami;
+    if (current.isEmpty || _passedKami == null) return;
+    try {
+      await _kamiDeviceReady.future;
+      final result = await _kami.check(current);
+      if (result.ok) return;
+      await widget.services.store.put(_kamiKey, '');
+      if (!mounted) return;
+      setState(() {
+        _savedKami = '';
+        _passedKami = null;
+      });
+    } on KamiException {
+      // 网络波动不锁机，等下一轮复核。
+    }
+  }
+
+  /// 每 30 秒复核一次卡密；失效即锁回验证页。
   void _startKamiGuard(String code) {
     _kamiGuard?.cancel();
-    _kamiGuard = Timer.periodic(AsterLinkApp.kamiGuardInterval, (_) async {
-      final current = _savedKami;
-      if (current.isEmpty) return;
-      try {
-        final result = await _kami.check(current);
-        if (result.ok) return;
-        await widget.services.store.put(_kamiKey, '');
-        if (!mounted) return;
-        setState(() {
-          _savedKami = '';
-          _passedKami = null;
-        });
-      } on KamiException {
-        // 网络波动不锁机，等下一轮复核。
-      }
+    _kamiGuard = Timer.periodic(AsterLinkApp.kamiGuardInterval, (_) {
+      unawaited(_recheckKami());
     });
   }
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     unawaited(_initKamiDevice());
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    // 从后台回到前台立即复核：后台停用时一回到 App 就锁，不必等定时器。
+    if (state == AppLifecycleState.resumed) unawaited(_recheckKami());
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _kamiGuard?.cancel();
     super.dispose();
   }
